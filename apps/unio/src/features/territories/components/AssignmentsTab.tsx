@@ -730,6 +730,19 @@ export function AssignmentsTab({
     [suggestion.conflicts],
   )
 
+  const segmentsById = useMemo(
+    () => new Map(segments.map((s) => [s.id, s])),
+    [segments],
+  )
+  const workSessionsById = useMemo(
+    () => new Map(workSessions.map((ws) => [`ws-${ws.id}`, ws])),
+    [workSessions],
+  )
+  const assignmentsById = useMemo(
+    () => new Map(assignments.map((a) => [a.id, a])),
+    [assignments],
+  )
+
   // History of the territories available in this departure (even if worked from another departure location)
   const recentTerritoryHistory = useMemo(() => {
     const history = buildTerritoryTimeline({
@@ -749,15 +762,29 @@ export function AssignmentsTab({
           ? new Set(selectedTerritoryIds)
           : null
 
+    const workSessionDateTerritories = new Set<string>()
+    for (const item of history) {
+      if (item.kind === 'workSession') {
+        for (const tid of item.territoryIds) {
+          workSessionDateTerritories.add(`${item.isoDate}::${tid}`)
+        }
+      }
+    }
+
     const filtered = history.filter((item) => {
       if (item.territoryIds.length === 0) return false
+      if (
+        item.kind === 'assignment' &&
+        item.territoryIds.some((tid) => workSessionDateTerritories.has(`${item.isoDate}::${tid}`))
+      ) {
+        return false
+      }
       if (scopeIds) {
         return item.territoryIds.some((tid) => scopeIds.has(tid))
       }
       return item.kind === 'workSession'
     })
 
-    // Prefer actual field executions (`workSession`) first when same date, then assignments
     return filtered.slice(0, 6)
   }, [
     assignments,
@@ -2552,6 +2579,71 @@ export function AssignmentsTab({
             ) : (
               <div className="divide-y divide-line">
                 {recentTerritoryHistory.map((row) => {
+                  const sessionKeys =
+                    row.kind === 'workSession'
+                      ? row.workSessionIds && row.workSessionIds.length > 0
+                        ? row.workSessionIds.map((id) => `ws-${id}`)
+                        : [row.id]
+                      : []
+                  const rowSessions = sessionKeys
+                    .map((key) => workSessionsById.get(key))
+                    .filter((s): s is NonNullable<typeof s> => Boolean(s))
+                  const assignment =
+                    row.kind === 'assignment' ? assignmentsById.get(row.id) : undefined
+
+                  const resolvedCodes: string[] = []
+                  const missingCodes: string[] = []
+                  if (rowSessions.length > 0) {
+                    for (const ws of rowSessions) {
+                      const terrSegs = segments.filter((s) => s.territoryId === ws.territoryId)
+                      const workedSet = new Set(ws.segmentsWorked)
+                      if (ws.segmentsWorked.length > 0) {
+                        for (const sid of ws.segmentsWorked) {
+                          const desc = segmentsById.get(sid)?.description
+                          if (desc && !resolvedCodes.includes(desc)) {
+                            resolvedCodes.push(desc)
+                          }
+                        }
+                      } else {
+                        const fallback =
+                          territoriesById.get(ws.territoryId)?.code ?? ws.territoryCodeRaw?.trim()
+                        if (fallback && !resolvedCodes.includes(fallback)) {
+                          resolvedCodes.push(fallback)
+                        }
+                      }
+                      const pendingIds =
+                        ws.segmentsPending && ws.segmentsPending.length > 0
+                          ? ws.segmentsPending
+                          : ws.completionState === 'partial' && terrSegs.length > 0 && ws.segmentsWorked.length > 0
+                            ? terrSegs
+                                .filter((s) => !workedSet.has(s.id) && !workedSet.has(s.description))
+                                .map((s) => s.id)
+                            : []
+                      for (const pid of pendingIds) {
+                        const desc = segmentsById.get(pid)?.description ?? pid
+                        if (desc && !missingCodes.includes(desc)) {
+                          missingCodes.push(desc)
+                        }
+                      }
+                    }
+                  } else if (assignment) {
+                    for (const snap of assignment.territorySnapshots) {
+                      if (snap.assignedSegmentCodes && snap.assignedSegmentCodes.length > 0) {
+                        for (const desc of snap.assignedSegmentCodes) {
+                          if (desc && !resolvedCodes.includes(desc)) {
+                            resolvedCodes.push(desc)
+                          }
+                        }
+                      } else if (snap.code && !resolvedCodes.includes(snap.code)) {
+                        resolvedCodes.push(snap.code)
+                      }
+                    }
+                  }
+                  const displayCodes =
+                    resolvedCodes.length > 0
+                      ? resolvedCodes.join(', ')
+                      : row.territoryCodeRaw?.trim() || row.territoryCodes.join(', ')
+
                   const statusBadge =
                     row.completionState === 'partial'
                       ? {
@@ -2575,7 +2667,7 @@ export function AssignmentsTab({
                   return (
                     <div
                       key={row.id}
-                      className="flex items-center justify-between gap-2 py-2.5 text-xs first:pt-0 last:pb-0"
+                      className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs first:pt-0 last:pb-0"
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
@@ -2592,15 +2684,20 @@ export function AssignmentsTab({
                             : '—'}
                         </p>
                       </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         <span className="rounded-full border border-[#C7D2FE] bg-[#EEF2FF] px-2 py-0.5 text-[11px] font-semibold text-[#4338CA]">
-                          {row.territoryCodes.join(', ')}
+                          {displayCodes}
                         </span>
                         <span
                           className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusBadge.cls}`}
                         >
                           {statusBadge.label}
                         </span>
+                        {missingCodes.length > 0 ? (
+                          <span className="rounded-full bg-[#FEF3C7] px-2 py-0.5 text-[10px] font-semibold text-[#92400E]">
+                            Falta: {missingCodes.join(', ')}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                   )

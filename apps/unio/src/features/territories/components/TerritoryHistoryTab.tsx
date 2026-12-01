@@ -38,6 +38,7 @@ import type {
   TerritoryAssignmentRecord,
   TerritoryRecord,
   TerritorySegmentRecord,
+  WorkSessionRecord,
 } from '../types'
 import { buildTerritoryWhatsappMessage } from '../whatsapp'
 import { HistoryImportModal } from './HistoryImportModal'
@@ -289,7 +290,12 @@ export function TerritoryHistoryTab({
     }
   }
 
-  async function handleDeleteEntry(entry: { id: string; kind: 'assignment' | 'workSession'; isoDate: string }) {
+  async function handleDeleteEntry(entry: {
+    id: string
+    kind: 'assignment' | 'workSession'
+    workSessionIds?: string[]
+    isoDate: string
+  }) {
     const label = entry.kind === 'workSession' ? 'execução confirmada' : 'designação'
     if (
       typeof window !== 'undefined' &&
@@ -300,7 +306,13 @@ export function TerritoryHistoryTab({
     setFeedbackErrorMsg('')
     try {
       if (entry.kind === 'workSession') {
-        await deleteWorkSession(entry.id.replace(/^ws-/, ''))
+        const ids =
+          entry.workSessionIds && entry.workSessionIds.length > 0
+            ? entry.workSessionIds
+            : [entry.id.replace(/^ws-/, '')]
+        for (const wsId of ids) {
+          await deleteWorkSession(wsId)
+        }
       } else {
         await deleteAssignment(entry.id)
       }
@@ -466,6 +478,13 @@ export function TerritoryHistoryTab({
                 : 'completed'
 
         const comment = (execCommentByKey[key] ?? existingSession?.notes ?? '').trim()
+        const workedSegLabels = doneIds
+          .map((id) => segmentsById.get(id)?.description ?? id)
+          .filter(Boolean)
+        const territoryCodeRaw =
+          terrSegments.length > 0 && workedSegLabels.length > 0 && workedSegLabels.length < terrSegments.length
+            ? workedSegLabels.join(', ')
+            : territory.code
 
         await recordTerritoryExecution({
           territoryId: territory.id,
@@ -482,7 +501,7 @@ export function TerritoryHistoryTab({
           assignmentId: assignment.id,
           regionId: territory.regionId,
           regionName: territory.regionName,
-          territoryCodeRaw: territory.code,
+          territoryCodeRaw,
         })
         savedCount += 1
       }
@@ -826,15 +845,50 @@ export function TerritoryHistoryTab({
         ) : (() => {
           const enrichedRows = visibleRows.map((row) => {
             const dayKey = weekdayKeyFromIso(row.isoDate)
-            const ws = row.kind === 'workSession' ? workSessionsById.get(row.id) : undefined
+            const sessionKeys =
+              row.kind === 'workSession'
+                ? row.workSessionIds && row.workSessionIds.length > 0
+                  ? row.workSessionIds.map((id) => `ws-${id}`)
+                  : [row.id]
+                : []
+            const rowSessions = sessionKeys
+              .map((key) => workSessionsById.get(key))
+              .filter((s): s is NonNullable<typeof s> => Boolean(s))
             const assignment =
               row.kind === 'assignment' ? assignmentsById.get(row.id) : undefined
             const resolvedSegmentCodes: string[] = []
-            if (ws && ws.segmentsWorked.length > 0) {
-              for (const sid of ws.segmentsWorked) {
-                const desc = segmentsById.get(sid)?.description
-                if (desc && !resolvedSegmentCodes.includes(desc)) {
-                  resolvedSegmentCodes.push(desc)
+            const missingSegmentCodes: string[] = []
+            if (rowSessions.length > 0) {
+              for (const ws of rowSessions) {
+                const terrSegs = segments.filter((s) => s.territoryId === ws.territoryId)
+                const workedSet = new Set(ws.segmentsWorked)
+                if (ws.segmentsWorked.length > 0) {
+                  for (const sid of ws.segmentsWorked) {
+                    const desc = segmentsById.get(sid)?.description
+                    if (desc && !resolvedSegmentCodes.includes(desc)) {
+                      resolvedSegmentCodes.push(desc)
+                    }
+                  }
+                } else {
+                  const fallbackCode =
+                    territoriesById.get(ws.territoryId)?.code ?? ws.territoryCodeRaw?.trim()
+                  if (fallbackCode && !resolvedSegmentCodes.includes(fallbackCode)) {
+                    resolvedSegmentCodes.push(fallbackCode)
+                  }
+                }
+                const pendingIds =
+                  ws.segmentsPending && ws.segmentsPending.length > 0
+                    ? ws.segmentsPending
+                    : ws.completionState === 'partial' && terrSegs.length > 0 && ws.segmentsWorked.length > 0
+                      ? terrSegs
+                          .filter((s) => !workedSet.has(s.id) && !workedSet.has(s.description))
+                          .map((s) => s.id)
+                      : []
+                for (const pid of pendingIds) {
+                  const desc = segmentsById.get(pid)?.description ?? pid
+                  if (desc && !missingSegmentCodes.includes(desc)) {
+                    missingSegmentCodes.push(desc)
+                  }
                 }
               }
             } else if (assignment) {
@@ -876,14 +930,14 @@ export function TerritoryHistoryTab({
                   Designado
                 </span>
               )
-            return { row, dayKey, territoryBadgeText, statusBadge }
+            return { row, dayKey, territoryBadgeText, missingSegmentCodes, statusBadge }
           })
 
           return (
             <>
               {/* Mobile card list (< md) */}
               <div className="divide-y divide-line md:hidden">
-                {enrichedRows.map(({ row, dayKey, territoryBadgeText, statusBadge }) => (
+                {enrichedRows.map(({ row, dayKey, territoryBadgeText, missingSegmentCodes, statusBadge }) => (
                   <div
                     key={row.id}
                     onClick={() => setSelectedEntryId(row.id)}
@@ -941,6 +995,11 @@ export function TerritoryHistoryTab({
                         {territoryBadgeText}
                       </span>
                       {statusBadge}
+                      {missingSegmentCodes.length > 0 ? (
+                        <span className="rounded-full bg-[#FEF3C7] px-2 py-0.5 text-[10px] font-semibold text-[#92400E]">
+                          Falta: {missingSegmentCodes.join(', ')}
+                        </span>
+                      ) : null}
                     </div>
                   </div>
                 ))}
@@ -964,7 +1023,7 @@ export function TerritoryHistoryTab({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
-                    {enrichedRows.map(({ row, dayKey, territoryBadgeText, statusBadge }) => (
+                    {enrichedRows.map(({ row, dayKey, territoryBadgeText, missingSegmentCodes, statusBadge }) => (
                       <tr
                         key={row.id}
                         onClick={() => setSelectedEntryId(row.id)}
@@ -995,6 +1054,11 @@ export function TerritoryHistoryTab({
                               {territoryBadgeText}
                             </span>
                             {statusBadge}
+                            {missingSegmentCodes.length > 0 ? (
+                              <span className="rounded-full bg-[#FEF3C7] px-2 py-0.5 text-[10px] font-semibold text-[#92400E]">
+                                Falta: {missingSegmentCodes.join(', ')}
+                              </span>
+                            ) : null}
                             {row.periodType ? (
                               <span className="rounded-full bg-[#F8FAFC] px-2 py-0.5 text-[10px] font-medium text-muted">
                                 {periodTypeLabel(row.periodType)}
@@ -1345,21 +1409,23 @@ export function TerritoryHistoryTab({
                                   </div>
                                 ) : null}
 
-                                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-[#92400E]">
-                                  <input
-                                    type="checkbox"
-                                    disabled={!canManage}
-                                    checked={isHalfFlag}
-                                    onChange={(e) =>
-                                      setExecPartialByKey((prev) => ({
-                                        ...prev,
-                                        [key]: e.target.checked,
-                                      }))
-                                    }
-                                    className="h-3.5 w-3.5 accent-[#D97706]"
-                                  />
-                                  Ficou pela metade / incompleto
-                                </label>
+                                {terrSegments.length === 0 ? (
+                                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-[#92400E]">
+                                    <input
+                                      type="checkbox"
+                                      disabled={!canManage}
+                                      checked={isHalfFlag}
+                                      onChange={(e) =>
+                                        setExecPartialByKey((prev) => ({
+                                          ...prev,
+                                          [key]: e.target.checked,
+                                        }))
+                                      }
+                                      className="h-3.5 w-3.5 accent-[#D97706]"
+                                    />
+                                    Ficou pela metade / incompleto
+                                  </label>
+                                ) : null}
                               </div>
                             ) : null}
 
@@ -1428,6 +1494,9 @@ export function TerritoryHistoryTab({
           entry={selectedEntry}
           assignment={selectedAssignment}
           territoriesById={territoriesById}
+          workSessionsById={workSessionsById}
+          segments={segments}
+          segmentsById={segmentsById}
           onClose={() => setSelectedEntryId(null)}
           onOpenDateInPlanner={onOpenDateInPlanner}
           onDelete={canManage ? () => void handleDeleteEntry(selectedEntry) : undefined}
@@ -1599,6 +1668,9 @@ function HistoryDetailDrawer({
   entry,
   assignment,
   territoriesById,
+  workSessionsById,
+  segments,
+  segmentsById,
   onClose,
   onOpenDateInPlanner,
   onDelete,
@@ -1606,6 +1678,9 @@ function HistoryDetailDrawer({
   entry: ReturnType<typeof buildTerritoryTimeline>[number]
   assignment: TerritoryAssignmentRecord | null
   territoriesById: Map<string, { code: string; regionName: string }>
+  workSessionsById: Map<string, WorkSessionRecord>
+  segments: TerritorySegmentRecord[]
+  segmentsById: Map<string, TerritorySegmentRecord>
   onClose: () => void
   onOpenDateInPlanner?: (isoDate: string) => void
   onDelete?: () => void
@@ -1704,27 +1779,60 @@ function HistoryDetailDrawer({
                   const code = snap?.code ?? entry.territoryCodes[idx] ?? live?.code ?? tid
                   const region = snap?.regionName ?? live?.regionName ?? ''
                   const wasExecuted = entry.executedTerritoryIds.includes(tid)
+                  const sessionIds =
+                    entry.kind === 'workSession'
+                      ? entry.workSessionIds && entry.workSessionIds.length > 0
+                        ? entry.workSessionIds.map((id) => `ws-${id}`)
+                        : [entry.id]
+                      : []
+                  const wsForTerr = sessionIds
+                    .map((key) => workSessionsById.get(key))
+                    .find((s) => s?.territoryId === tid)
+                  const terrSegs = segments.filter((s) => s.territoryId === tid)
+                  const workedLabels = wsForTerr
+                    ? wsForTerr.segmentsWorked
+                        .map((sid) => segmentsById.get(sid)?.description ?? sid)
+                        .filter(Boolean)
+                    : []
+                  const workedSet = new Set(wsForTerr?.segmentsWorked ?? [])
+                  const missingIds = wsForTerr
+                    ? wsForTerr.segmentsPending && wsForTerr.segmentsPending.length > 0
+                      ? wsForTerr.segmentsPending
+                      : wsForTerr.completionState === 'partial' && terrSegs.length > 0 && wsForTerr.segmentsWorked.length > 0
+                        ? terrSegs
+                            .filter((s) => !workedSet.has(s.id) && !workedSet.has(s.description))
+                            .map((s) => s.id)
+                        : []
+                    : []
+                  const missingLabels = missingIds
+                    .map((pid) => segmentsById.get(pid)?.description ?? pid)
+                    .filter(Boolean)
+
                   return (
-                    <span
-                      key={`${tid}-${idx}`}
-                      className="inline-flex items-center gap-1 rounded-full border border-[#C7D2FE] bg-[#EEF2FF] px-2.5 py-1 text-xs font-semibold text-[#4338CA]"
-                    >
-                      {code}
-                      {region ? (
-                        <span className="font-normal text-[#6366F1]">({region})</span>
-                      ) : null}
-                      {entry.kind === 'assignment' ? (
-                        <span
-                          className={`ml-1 rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
-                            wasExecuted
-                              ? 'bg-[#DCFCE7] text-[#166534]'
-                              : 'bg-white/80 text-[#475569]'
-                          }`}
-                        >
-                          {wasExecuted ? 'Trabalhado' : 'Designado'}
+                    <div key={`${tid}-${idx}`} className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#C7D2FE] bg-[#EEF2FF] px-2.5 py-1 text-xs font-semibold text-[#4338CA]">
+                        {workedLabels.length > 0 ? workedLabels.join(', ') : code}
+                        {region ? (
+                          <span className="font-normal text-[#6366F1]">({region})</span>
+                        ) : null}
+                        {entry.kind === 'assignment' ? (
+                          <span
+                            className={`ml-1 rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
+                              wasExecuted
+                                ? 'bg-[#DCFCE7] text-[#166534]'
+                                : 'bg-white/80 text-[#475569]'
+                            }`}
+                          >
+                            {wasExecuted ? 'Trabalhado' : 'Designado'}
+                          </span>
+                        ) : null}
+                      </span>
+                      {missingLabels.length > 0 ? (
+                        <span className="inline-flex items-center rounded-full bg-[#FEF3C7] px-2.5 py-0.5 text-[11px] font-semibold text-[#92400E]">
+                          Falta: {missingLabels.join(', ')}
                         </span>
                       ) : null}
-                    </span>
+                    </div>
                   )
                 })}
               </div>

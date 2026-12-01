@@ -122,6 +122,7 @@ export type WorkSessionRecord = {
   dateEndIso?: string | null
   dateNote?: string | null
   segmentsWorked: string[]
+  segmentsPending?: string[]
   notes: string
   completionState?: WorkSessionCompletionState
   periodType?: DeparturePeriodType | null
@@ -145,6 +146,7 @@ export type ConductorOption = {
 export type TerritoryTimelineEntry = {
   id: string
   kind: 'assignment' | 'workSession'
+  workSessionIds?: string[]
   isoDate: string
   dateEndIso?: string | null
   dateNote?: string | null

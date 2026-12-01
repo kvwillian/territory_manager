@@ -219,35 +219,85 @@ export function buildTerritoryTimeline(params: {
     dedupedSessionsMap.set(dedupKey, session)
   }
 
+  const groupedSessions = new Map<string, WorkSessionRecord[]>()
   for (const session of dedupedSessionsMap.values()) {
-    const territory = territoriesById.get(session.territoryId)
-    const regionName = session.regionName || territory?.regionName || ''
-    const displayCode =
-      territory?.code ?? session.territoryCodeRaw ?? session.territoryId
-    const locationLabel = session.locationName?.trim()
-      ? session.locationName.trim()
+    const locationKey = (session.locationName ?? '').trim().toLowerCase()
+    const conductorKey = (session.conductorName ?? '').trim().toLowerCase()
+    const groupKey = session.assignmentId
+      ? `assign::${session.assignmentId}`
+      : `${session.isoDate}::${session.periodType ?? ''}::${locationKey}::${conductorKey}`
+    const list = groupedSessions.get(groupKey) ?? []
+    list.push(session)
+    groupedSessions.set(groupKey, list)
+  }
+
+  for (const group of groupedSessions.values()) {
+    const first = group[0]!
+    const territoryIds: string[] = []
+    const territoryCodes: string[] = []
+    const rawCodes: string[] = []
+    const conductorNames: string[] = []
+    const notesList: string[] = []
+    const workSessionIds: string[] = []
+    const states = new Set<WorkSessionCompletionState>()
+
+    for (const session of group) {
+      workSessionIds.push(session.id)
+      const territory = territoriesById.get(session.territoryId)
+      const displayCode =
+        territory?.code ?? session.territoryCodeRaw ?? session.territoryId
+      if (!territoryIds.includes(session.territoryId)) {
+        territoryIds.push(session.territoryId)
+      }
+      if (!territoryCodes.includes(displayCode)) {
+        territoryCodes.push(displayCode)
+      }
+      if (session.territoryCodeRaw?.trim() && !rawCodes.includes(session.territoryCodeRaw.trim())) {
+        rawCodes.push(session.territoryCodeRaw.trim())
+      }
+      if (session.conductorName?.trim() && !conductorNames.includes(session.conductorName.trim())) {
+        conductorNames.push(session.conductorName.trim())
+      }
+      if (session.notes?.trim() && !notesList.includes(session.notes.trim())) {
+        notesList.push(session.notes.trim())
+      }
+      states.add(session.completionState ?? 'completed')
+    }
+
+    const firstTerritory = territoriesById.get(first.territoryId)
+    const regionName = first.regionName || firstTerritory?.regionName || ''
+    const locationLabel = first.locationName?.trim()
+      ? first.locationName.trim()
       : regionName
         ? `Execução em campo (${regionName})`
         : 'Execução em campo'
+    const completionState: WorkSessionCompletionState =
+      states.size === 1
+        ? [...states][0]!
+        : states.has('completed') || states.has('partial')
+          ? 'partial'
+          : 'incomplete'
+
     items.push({
-      id: `ws-${session.id}`,
+      id: `ws-${first.id}`,
       kind: 'workSession',
-      isoDate: session.isoDate,
-      dateEndIso: session.dateEndIso ?? null,
-      dateNote: session.dateNote ?? null,
+      workSessionIds,
+      isoDate: first.isoDate,
+      dateEndIso: first.dateEndIso ?? null,
+      dateNote: first.dateNote ?? null,
       locationId: null,
       locationName: locationLabel,
       regionName,
-      periodType: session.periodType ?? null,
-      conductorNames: session.conductorName ? [session.conductorName] : [],
-      conductorRaw: session.conductorRaw,
-      territoryIds: [session.territoryId],
-      territoryCodes: [displayCode],
-      territoryCodeRaw: session.territoryCodeRaw,
-      executedTerritoryIds: [session.territoryId],
-      completionState: session.completionState ?? 'completed',
-      raw: session.raw,
-      notes: session.notes,
+      periodType: first.periodType ?? null,
+      conductorNames,
+      conductorRaw: first.conductorRaw,
+      territoryIds,
+      territoryCodes,
+      territoryCodeRaw: rawCodes.join(', '),
+      executedTerritoryIds: [...territoryIds],
+      completionState,
+      raw: first.raw,
+      notes: notesList.join(' · '),
     })
   }
 
